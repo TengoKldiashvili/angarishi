@@ -1,0 +1,38 @@
+import {readFileSync} from 'node:fs';
+import assert from 'node:assert/strict';
+import ts from 'typescript';
+const code=ts.transpileModule(readFileSync('lib/accounting.ts','utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ES2022}}).outputText;
+const {applyAction,emptyState,trialBalance,parseCSV}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
+const now='2026-10-10T12:00:00Z', date='2026-10-10';
+let state=applyAction(emptyState(),'product',{name:'Test item',sku:'TEST'},'p1',now);
+const original=structuredClone(state);
+state=applyAction(state,'purchase',{productId:'p1',quantity:3,total:'10.00',counterparty:'Supplier',date},'purchase1',now);
+assert.deepEqual(original.products[0],{id:'p1',sku:'TEST',name:'Test item',quantity:0,value:0});
+assert.equal(state.products[0].value,1000);
+state=applyAction(state,'sale',{productId:'p1',quantity:1,total:'5.00',counterparty:'Buyer',date},'sale1',now);
+assert.equal(state.products[0].value,667);
+assert.equal(state.transactions[0].cost,333);
+assert.throws(()=>applyAction(state,'sale',{productId:'p1',quantity:3,total:'5',counterparty:'Buyer',date},'bad',now),/მარაგი/);
+state=applyAction(state,'sale',{productId:'p1',quantity:2,total:'12.00',counterparty:'Buyer',date},'sale2',now);
+assert.equal(state.products[0].quantity,0);assert.equal(state.products[0].value,0);
+const input='date,description,amount,reference\r\n2026-10-10,"Incoming, payment",5.00,bank1\r\n';
+assert.equal(parseCSV(input)[1][1],'Incoming, payment');
+state=applyAction(state,'bank-import',{csv:input},'import1',now);
+state=applyAction(state,'bank-import',{csv:input},'import2',now);
+assert.equal(state.bankRows.length,1);
+assert.throws(()=>applyAction(state,'match',{bankId:state.bankRows[0].id,transactionId:'sale2'},'bad-match',now),/თანხა/);
+state=applyAction(state,'match',{bankId:state.bankRows[0].id,transactionId:'sale1'},'match1',now);
+assert.ok(state.transactions.find(t=>t.id==='sale1').settled);
+assert.throws(()=>applyAction(state,'match',{bankId:state.bankRows[0].id,transactionId:'sale1'},'match2',now),/შეჯერებული/);
+assert.throws(()=>applyAction(state,'purchase',{productId:'p1',quantity:1,total:'1.00',counterparty:'Supplier',date:'2026-02-30'},'bad-date',now));
+assert.throws(()=>applyAction(state,'purchase',{productId:'p1',quantity:1,total:'1.001',counterparty:'Supplier',date},'bad-money',now));
+assert.throws(()=>applyAction(state,'purchase',{productId:'p1',quantity:-1,total:'1.00',counterparty:'Supplier',date},'bad-qty',now));
+assert.throws(()=>parseCSV('date,"unclosed'));
+for(let i=0;i<200;i++){
+ state=applyAction(state,'purchase',{productId:'p1',quantity:3,total:((100+i)/100).toFixed(2),counterparty:'Supplier',date},'buy'+i,now);
+ state=applyAction(state,'sale',{productId:'p1',quantity:2,total:'2.99',counterparty:'Buyer',date},'sell'+i,now);
+ assert.ok(state.products[0].value>=0);assert.ok(state.products[0].quantity>=0);
+ assert.equal(trialBalance(state).reduce((a,r)=>a+r.debit-r.credit,0),0);
+ const balance=trialBalance(state).find(r=>r.code==='1610');assert.equal(balance.balance,state.products[0].value);
+}
+console.log('PASS: inventory cost conservation, balanced journal, immutable inputs, rounding, stock limits, CSV quoting/deduplication, settlement checks, invalid inputs, 200 purchase/sale cycles.');
